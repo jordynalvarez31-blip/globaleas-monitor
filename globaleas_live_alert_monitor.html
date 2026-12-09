@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101820">
+<title>GlobalEAS Live Alert Monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#101820;--panel:#1b2935;--line:#334554;--text:#eef5f8;--muted:#a9bbc6;--red:#ff5252;--green:#58d68d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui, sans-serif}
+header{padding:22px 16px;background:#172633;border-bottom:3px solid var(--red)}
+h1{font-size:1.35rem;margin:0 0 5px}header p{margin:0;color:var(--muted);font-size:.9rem}
+main{max-width:850px;margin:auto;padding:16px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px;margin:0 0 14px}
+.status{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.dot{width:10px;height:10px;border-radius:50%;background:#8999a3;display:inline-block}
+.dot.live{background:var(--green);box-shadow:0 0 10px var(--green)}
+button{border:0;border-radius:9px;padding:12px 15px;font-weight:700;font-size:1rem;background:#f4c542;color:#17202a}
+button.secondary{background:#334554;color:var(--text)}button:disabled{opacity:.5}
+.controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.small{color:var(--muted);font-size:.88rem;line-height:1.45}
+.alert{border-left:4px solid var(--red);padding:12px;margin:10px 0;background:#14212b;border-radius:6px}
+.alert h3{margin:0 0 6px;font-size:1rem}.alert p{margin:5px 0;color:#d4e0e6;white-space:pre-wrap}
+.alert a{color:#8fd3ff;overflow-wrap:anywhere}
+#alerts:empty:after{content:"No alerts have been loaded yet.";color:var(--muted)}
+#count{font-variant-numeric:tabular-nums;font-weight:700}
+footer{color:var(--muted);font-size:.8rem;padding:12px 2px}
+</style>
+</head>
+<body>
+<header>
+  <h1>GLOBAL EAS · LIVE ALERT MONITOR</h1>
+  <p>All locations · Unfiltered GlobalEAS active-alert feed</p>
+</header>
+<main>
+  <section class="panel">
+    <div class="status"><span id="dot" class="dot"></span><strong id="state">Not connected</strong></div>
+    <p class="small" id="lastcheck">Waiting to check the GlobalEAS feed.</p>
+    <div class="controls">
+      <button id="audioBtn">Enable audio announcements</button>
+      <button id="notifyBtn" class="secondary">Enable notifications</button>
+      <button id="checkBtn" class="secondary">Check now</button>
+    </div>
+    <p class="small">Audio starts only after you tap Enable audio. Keep this page open and your phone awake for the most reliable monitoring. Android may pause background tabs.</p>
+  </section>
+  <section class="panel">
+    <div class="status"><strong>Active alerts</strong><span id="count">0</span></div>
+    <div id="alerts"></div>
+  </section>
+  <section class="panel">
+    <strong>Important</strong>
+    <p class="small">This is an independent convenience monitor, not an official emergency-warning receiver. It may be delayed or unavailable, and browser audio/notifications are not guaranteed. Keep Android Emergency Alerts enabled and follow official local instructions.</p>
+    <p class="small">Source: <a href="https://alerts.globaleas.org/" target="_blank" rel="noopener">alerts.globaleas.org</a></p>
+  </section>
+  <footer>Refresh interval: 30 seconds · Feed: GlobalEAS CAR CAP/Atom</footer>
+</main>
+<script>
+(() => {
+  const FEED = "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed";
+  const UPDATE = "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/update";
+  const POLL_MS = 30000;
+  const $ = id => document.getElementById(id);
+  let audioEnabled = false, initialized = false, known = new Set(), busy = false;
+
+  function clean(s) {
+    const d = document.createElement("div");
+    d.innerHTML = s || "";
+    return (d.textContent || d.innerText || "").trim();
+  }
+  function firstText(parent, selectors) {
+    for (const sel of selectors) {
+      const el = parent.querySelector(sel);
+      if (el) return el.textContent.trim();
+    }
+    return "";
+  }
+  function speak(text) {
+    if (!audioEnabled || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text.slice(0, 500));
+    utter.rate = 0.95;
+    window.speechSynthesis.speak(utter);
+  }
+  function announce(item) {
+    const msg = "New Global E A S alert. " + item.title + ". " + item.summary;
+    speak(msg);
+    if ("Notification" in window && Notification.permission === "granted") {
+      try { new Notification("New GlobalEAS alert", { body: item.title }); } catch(e) {}
+    }
+  }
+  function render(items) {
+    $("count").textContent = String(items.length);
+    const host = $("alerts");
+    host.replaceChildren();
+    for (const item of items.slice(0, 60)) {
+      const card = document.createElement("article");
+      card.className = "alert";
+      const h = document.createElement("h3"); h.textContent = item.title || "Untitled alert";
+      const p = document.createElement("p"); p.textContent = item.summary || "Open the source alert for details.";
+      card.append(h, p);
+      if (item.updated) {
+        const date = document.createElement("p"); date.className = "small"; date.textContent = item.updated;
+        card.append(date);
+      }
+      if (item.link) {
+        const a = document.createElement("a"); a.href = item.link; a.target = "_blank"; a.rel = "noopener";
+        a.textContent = "Open original alert"; card.append(a);
+      }
+      host.append(card);
+    }
+  }
+  async function check() {
+    if (busy) return;
+    busy = true; $("checkBtn").disabled = true;
+    try {
+      // The update endpoint is queried as a lightweight feed-change check.
+      await fetch(UPDATE, {cache:"no-store"}).catch(() => null);
+      const response = await fetch(FEED, {cache:"no-store"});
+      if (!response.ok) throw new Error("Feed returned HTTP " + response.status);
+      const xmlText = await response.text();
+      const xml = new DOMParser().parseFromString(xmlText, "application/xml");
+      if (xml.querySelector("parsererror")) throw new Error("The feed did not return valid Atom/XML.");
+      const entries = [...xml.getElementsByTagNameNS("*", "entry")];
+      const items = entries.map(entry => {
+        const title = firstText(entry, ["title"]);
+        const summary = clean(firstText(entry, ["summary", "content"]));
+        const updated = firstText(entry, ["updated", "published"]);
+        const id = firstText(entry, ["id"]) || title + "|" + updated;
+        const linkEl = [...entry.getElementsByTagNameNS("*","link")].find(x => !x.getAttribute("rel") || x.getAttribute("rel")==="alternate");
+        return {id,title,summary,updated,link:linkEl ? linkEl.getAttribute("href") : ""};
+      });
+      const fresh = items.filter(x => !known.has(x.id));
+      if (!initialized) {
+        items.forEach(x => known.add(x.id));
+        initialized = true; // Don't announce old alerts on the first load.
+      } else {
+        fresh.reverse().forEach(x => { known.add(x.id); announce(x); });
+      }
+      render(items);
+      $("dot").className = "dot live";
+      $("state").textContent = "Connected · monitoring all feed entries";
+      $("lastcheck").textContent = "Last successful check: " + new Date().toLocaleString() +
+        (fresh.length ? " · " + fresh.length + " new item(s)." : " · No new items.");
+    } catch (err) {
+      $("dot").className = "dot";
+      $("state").textContent = "Unable to read feed";
+      $("lastcheck").textContent = err.message + " Check your connection or whether the source permits browser access (CORS).";
+    } finally {
+      busy = false; $("checkBtn").disabled = false;
+    }
+  }
+
+  $("audioBtn").addEventListener("click", () => {
+    audioEnabled = true;
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const test = new SpeechSynthesisUtterance("Audio announcements enabled.");
+      window.speechSynthesis.speak(test);
+      $("audioBtn").textContent = "Audio announcements enabled";
+      $("audioBtn").disabled = true;
+    } else {
+      $("audioBtn").textContent = "Speech audio not supported in this browser";
+    }
+  });
+  $("notifyBtn").addEventListener("click", async () => {
+    if (!("Notification" in window)) { $("notifyBtn").textContent = "Notifications unsupported"; return; }
+    const permission = await Notification.requestPermission();
+    $("notifyBtn").textContent = permission === "granted" ? "Notifications enabled" : "Notifications not enabled";
+  });
+  $("checkBtn").addEventListener("click", check);
+  check();
+  setInterval(check, POLL_MS);
+})();
+</script>
+</body>
+</html>
